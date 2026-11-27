@@ -20,6 +20,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/gguf_dequantize.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/slice.hpp"
@@ -250,6 +251,100 @@ std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan) {
     return make_weight_node(output, first_source.qtype, first_source.source_name);
 }
 
+// A Q5_K / Q6_K projection kept as GGUF blocks; null when `node` is not the right-hand operand of exactly one MatMul.
+// Any other consumer (a Gather, a second MatMul) would make the plugin decode the whole weight.
+std::shared_ptr<ov::Node> materialize_native_kquant(const std::shared_ptr<ov::Node>& node, const WeightPlan& plan) {
+    using ov::op::internal::GGUFDequantize;
+    constexpr size_t block_size = GGUFDequantize::block_size;
+    if (plan.shape.size() != 2 || plan.runs.empty())
+        return nullptr;
+    const auto& first = plan.runs.front().source();
+    if (!first.native || (first.qtype != GGUF_TYPE_Q5_K && first.qtype != GGUF_TYPE_Q6_K) ||
+        plan.shape[1] % block_size != 0 || first.shape.size() != 2 || first.shape[1] % block_size != 0)
+        return nullptr;
+    const auto targets = node->output(0).get_target_inputs();
+    if (targets.size() != 1 || targets.begin()->get_index() != 1)
+        return nullptr;
+    const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(targets.begin()->get_node()->shared_from_this());
+    if (!matmul || matmul->get_transpose_a() || !matmul->get_transpose_b())
+        return nullptr;
+
+    // A column selection either moves whole blocks, or is a permutation of all columns, which is applied to
+    // the activation instead: W[:, columns] x A == W x A[order].
+    std::vector<size_t> block_columns;
+    std::vector<int64_t> activation_order;
+    if (!plan.columns.empty()) {
+        if (plan.columns.size() != plan.shape[1])
+            return nullptr;
+        bool whole_blocks = true;
+        for (size_t i = 0; whole_blocks && i < plan.columns.size(); i += block_size) {
+            const auto base = static_cast<size_t>(plan.columns[i]);
+            whole_blocks = base % block_size == 0;
+            for (size_t j = 1; whole_blocks && j < block_size; ++j)
+                whole_blocks = static_cast<size_t>(plan.columns[i + j]) == base + j;
+            if (whole_blocks)
+                block_columns.push_back(base / block_size);
+        }
+        if (!whole_blocks) {
+            block_columns.clear();
+            if (first.shape[1] != plan.shape[1])
+                return nullptr;
+            activation_order.assign(plan.columns.size(), -1);
+            for (size_t j = 0; j < plan.columns.size(); ++j) {
+                const auto column = static_cast<size_t>(plan.columns[j]);
+                if (column >= activation_order.size() || activation_order[column] >= 0)
+                    return nullptr;
+                activation_order[column] = static_cast<int64_t>(j);
+            }
+        }
+    }
+
+    const auto format = first.qtype == GGUF_TYPE_Q5_K ? GGUFDequantize::Format::Q5_K : GGUFDequantize::Format::Q6_K;
+    const size_t block_bytes = GGUFDequantize::block_bytes(format);
+    const size_t source_row_bytes = first.shape[1] / block_size * block_bytes;
+    const size_t row_bytes = plan.shape[1] / block_size * block_bytes;
+    for (const auto& run : plan.runs) {
+        const auto& source = run.source();
+        if (source.data.get_byte_size() != source.shape[0] * source_row_bytes)
+            return nullptr;
+    }
+
+    ov::Tensor blocks;
+    const auto& whole = plan.runs.front();
+    if (block_columns.empty() && plan.runs.size() == 1 && whole.first == 0 && whole.count == whole.source().shape[0]) {
+        // The mapped file bytes are used as they are.
+        const auto& data = whole.source().data;
+        const ov::Tensor view(ov::element::u8, ov::Shape{plan.shape[0], row_bytes}, const_cast<void*>(data.data()));
+        blocks = ov::Tensor(view, std::make_shared<ov::Tensor>(data));
+    } else {
+        blocks = ov::Tensor(ov::element::u8, ov::Shape{plan.shape[0], row_bytes});
+        auto* out = static_cast<uint8_t*>(blocks.data());
+        for (const auto& run : plan.runs) {
+            const auto* rows = static_cast<const uint8_t*>(run.source().data.data()) + run.first * source_row_bytes;
+            for (size_t r = 0; r < run.count; ++r, rows += source_row_bytes) {
+                if (block_columns.empty()) {
+                    std::memcpy(out, rows, row_bytes);
+                    out += row_bytes;
+                } else {
+                    for (const auto column : block_columns) {
+                        std::memcpy(out, rows + column * block_bytes, block_bytes);
+                        out += block_bytes;
+                    }
+                }
+            }
+        }
+    }
+    if (!activation_order.empty()) {
+        auto indices = ov::op::v0::Constant::create(ov::element::i64, {activation_order.size()}, activation_order);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {-1});
+        auto reordered = std::make_shared<ov::op::v8::Gather>(matmul->input_value(0), indices, axis);
+        ov::copy_runtime_info(matmul, reordered);
+        matmul->input(0).replace_source_output(reordered);
+    }
+    auto constant = std::make_shared<ov::op::v0::Constant>(blocks);
+    return std::make_shared<GGUFDequantize>(constant, format, ov::element::f32);
+}
+
 void fuse_projections(const std::shared_ptr<ov::Model>& model) {
     using MatMul = ov::op::v0::MatMul;
     std::map<std::pair<ov::Node*, size_t>, std::vector<std::shared_ptr<MatMul>>> groups;
@@ -353,8 +448,9 @@ void gather_packed_rows(const std::shared_ptr<ov::Model>& model) {
 
 }  // namespace
 
-MaterializeGGUFWeights::MaterializeGGUFWeights(std::shared_ptr<SharedWeights> shared_weights)
-    : m_shared_weights(std::move(shared_weights)) {}
+MaterializeGGUFWeights::MaterializeGGUFWeights(std::shared_ptr<SharedWeights> shared_weights, bool native_kquants)
+    : m_shared_weights(std::move(shared_weights)),
+      m_native_kquants(native_kquants) {}
 
 bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
     bool changed = false;
@@ -378,7 +474,9 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
             roots.emplace_back(node, &*plan);
     }
     for (const auto& [node, plan] : roots) {
-        auto materialized = materialize_plan(*plan);
+        auto materialized = m_native_kquants ? materialize_native_kquant(node, *plan) : nullptr;
+        if (!materialized)
+            materialized = materialize_plan(*plan);
         OPENVINO_ASSERT(materialized->get_output_shape(0) == node->get_output_shape(0) &&
                             materialized->get_output_element_type(0) == node->get_output_element_type(0),
                         "Folded GGUF weight has unexpected shape or type");
@@ -387,6 +485,16 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     }
     for (const auto& node : model->get_ordered_ops())
         if (const auto weight = ov::as_type_ptr<GGUFConstant>(node)) {
+            // A weight read straight by its MatMul has no wrapper node, so it is not among the roots above.
+            if (m_native_kquants) {
+                if (const auto& plan = plan_weight(weight, plans)) {
+                    if (auto native = materialize_native_kquant(weight, *plan)) {
+                        ov::replace_node_update_name(weight, native);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             // Raw cgraph weights only: llama.cpp converts the same weights once per graph topology.
             const auto& source = weight->source();
             const auto build = [&] {

@@ -23,7 +23,8 @@ public:
     TranslateSession(const frontend::InputModel::Ptr& input_model,
                      const std::unordered_map<std::string, CreatorFunction>& translator_map,
                      const std::vector<DecoderTransformationExtension::Ptr>& transformation_extensions = {},
-                     std::shared_ptr<SharedWeights> shared_weights = {});
+                     std::shared_ptr<SharedWeights> shared_weights = {},
+                     bool native_kquants = false);
 
     std::shared_ptr<Model> get_converted_model();
     std::shared_ptr<Model> translate_graph(const frontend::InputModel::Ptr& input_model);
@@ -35,6 +36,7 @@ private:
     std::shared_ptr<Model> m_ov_model;
     std::vector<DecoderTransformationExtension::Ptr> m_transformation_extensions;
     std::shared_ptr<SharedWeights> m_shared_weights;
+    bool m_native_kquants;
 };
 
 }  // namespace ov::frontend::gguf

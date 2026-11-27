@@ -17,6 +17,7 @@ guarantee across releases: build against the release that will load the extensio
 | Prepare a stateful decoder with GenAI IO | `ov::frontend::gguf::adapt_to_genai()` | After `convert()` |
 | Change state handling or the model interface | `ov::frontend::DecoderTransformationExtension` | `convert()` |
 | Share weights between models converted from one `GgufDecoder` | `ov::frontend::gguf::WeightSharingExtension` | `convert()` |
+| Keep Q5_K / Q6_K matrix weights as GGUF blocks for a plugin that reads them (GPU `FullyConnectedGGUF`) | `ov::frontend::gguf::NativeKQuantExtension` | `convert()` |
 
 Architecture and projector extensions apply only to native `.gguf` files, weight sharing only to a
 supplied `GgufDecoder`; converters and passes apply to both input paths. None of them add
