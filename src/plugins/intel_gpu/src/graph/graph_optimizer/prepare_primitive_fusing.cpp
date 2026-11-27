@@ -864,7 +864,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
         };
 
         // FullyConnectedGGUF fuses one residual sum of its own shape and type (no broadcast), plain layouts.
-        auto fc_gguf_supports_fusing = [](fully_connected_gguf_node& node, const eltwise_node& eltw, const program_node& peer) -> bool {
+        auto fc_gguf_supports_fusing = [](fully_connected_gguf_node& node, eltwise_node& eltw, program_node& peer) -> bool {
             const auto prim = eltw.get_primitive();
             if (node.has_fused_primitives() || prim->mode != eltwise_mode::sum || !prim->coefficients.empty())
                 return false;
