@@ -82,8 +82,10 @@ __kernel void gguf_weight_transcode(const __global uchar* source, __global half*
 #undef FUNC
 #endif
 
-__kernel void gguf_weight_transcode(const __global uchar* source, __global half* weights) {
+__kernel void gguf_weight_transcode(const __global uchar* source, __global half* weights, ulong blocks) {
     const size_t block = get_global_id(0);
+    if (block >= blocks)
+        return;
     const __global uchar* packed = source + block * GGUF_BLOCK_BYTES;
     __global half* output = weights + block * GGUF_BLOCK_ELEMS;
 #if defined(GGUF_Q4_K) || defined(GGUF_Q5_K)

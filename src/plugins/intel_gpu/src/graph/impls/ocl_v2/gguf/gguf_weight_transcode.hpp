@@ -56,21 +56,20 @@ public:
 
         const auto blocks_per_row = shape[1] / block_elems;
         const auto blocks = shape[0] * blocks_per_row;
+        // One work item per group would leave the other subgroup lanes idle.
+        constexpr size_t local_size = 16;
         cldnn::kernel_arguments_desc descriptor;
-        descriptor.workGroups.global = {blocks, 1, 1};
-        descriptor.workGroups.local = {1, 1, 1};
-        descriptor.arguments = {{cldnn::argument_desc::Types::INPUT, 0}, {cldnn::argument_desc::Types::OUTPUT, 0}};
+        descriptor.workGroups.global = {(blocks + local_size - 1) / local_size * local_size, 1, 1};
+        descriptor.workGroups.local = {local_size, 1, 1};
+        descriptor.arguments = {{cldnn::argument_desc::Types::INPUT, 0}, {cldnn::argument_desc::Types::OUTPUT, 0}, {cldnn::argument_desc::Types::SCALAR, 0}};
         cldnn::kernel_arguments_data arguments;
         arguments.inputs = {packed_weights};
         arguments.outputs = {weights};
-        if (m_shuffled) {
-            cldnn::scalar_desc columns{};
-            columns.t = cldnn::scalar_desc::Types::UINT64;
-            columns.v.u64 = blocks_per_row;
-            descriptor.arguments.push_back({cldnn::argument_desc::Types::SCALAR, 0});
-            descriptor.scalars.push_back(columns);
-            arguments.scalars = &descriptor.scalars;
-        }
+        cldnn::scalar_desc count{};
+        count.t = cldnn::scalar_desc::Types::UINT64;
+        count.v.u64 = m_shuffled ? blocks_per_row : blocks;
+        descriptor.scalars.push_back(count);
+        arguments.scalars = &descriptor.scalars;
         stream.set_arguments(*m_kernel, descriptor, arguments);
         return stream.enqueue_kernel(*m_kernel, descriptor, arguments, deps, true);
     }

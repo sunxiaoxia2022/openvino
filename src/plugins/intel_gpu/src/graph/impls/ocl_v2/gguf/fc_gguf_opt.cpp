@@ -580,7 +580,10 @@ private:
             (matrix[0] == 0 || matrix[0] % 16 != 0 || matrix[1] == 0 || matrix[1] % 256 != 0)) {
             return false;
         }
-        return rows > 1 && !can_execute_gguf_prefill(engine, rows, matrix[0], matrix[1], weights.data_type);
+        // Raw GEMM prefill stages exist only for shuffled weights.
+        const bool has_raw_prefill = params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled &&
+                                     can_execute_gguf_prefill(engine, rows, matrix[0], matrix[1], weights.data_type);
+        return rows > 1 && !has_raw_prefill;
     }
 
     std::optional<dnnl::matmul::primitive_desc> m_onednn_desc;
