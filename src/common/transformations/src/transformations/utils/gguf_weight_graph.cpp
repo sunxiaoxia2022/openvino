@@ -76,6 +76,14 @@ GgufBlockLayout gguf_block_layout(uint32_t type) {
         return {256, 210};
     case GGUF_TYPE_Q8_K:
         return {256, 292};
+    case GGUF_TYPE_IQ3_XXS:
+        return {256, 98};
+    case GGUF_TYPE_IQ3_S:
+        return {256, 110};
+    case GGUF_TYPE_IQ2_S:
+        return {256, 82};
+    case GGUF_TYPE_IQ4_XS:
+        return {256, 136};
     case GGUF_TYPE_I8:
         return {1, 1};
     case GGUF_TYPE_I16:
@@ -121,6 +129,14 @@ ov::element::Type gguf_native_element_type(uint32_t type) {
         return element::ggufq81;
     case GGUF_TYPE_Q8_K:
         return element::ggufq8k;
+    case GGUF_TYPE_IQ2_S:
+        return element::gguf_iq2_s;
+    case GGUF_TYPE_IQ3_XXS:
+        return element::gguf_iq3_xxs;
+    case GGUF_TYPE_IQ3_S:
+        return element::gguf_iq3_s;
+    case GGUF_TYPE_IQ4_XS:
+        return element::gguf_iq4_xs;
     case GGUF_TYPE_Q1_0:
         return element::ggufq10;
     case GGUF_TYPE_Q2_0:
@@ -174,6 +190,12 @@ std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name, 
     case GGUF_TYPE_Q8_K:
         // 256 i8 weights + an f32 (not f16) scale + 16 i16 bsums, which the dequant ignores.
         return QuantLayout{ov::element::i8, 1, ov::element::f32, 256, symmetric};
+    case GGUF_TYPE_IQ3_XXS:
+    case GGUF_TYPE_IQ3_S:
+    case GGUF_TYPE_IQ4_XS:
+        return QuantLayout{ov::element::i8, 1, ov::element::f32, 32, symmetric};
+    case GGUF_TYPE_IQ2_S:
+        return QuantLayout{ov::element::i8, 1, ov::element::f32, 16, symmetric};
     case GGUF_TYPE_Q2_K:
         return QuantLayout{ov::element::u2, 1, ov::element::f16, 16, asymmetric};
     case GGUF_TYPE_Q2_0:
@@ -311,7 +333,12 @@ WeightFormat get_weight_format(GgufTensorType qtype) {
     case GGUF_TYPE_Q5_0:
     case GGUF_TYPE_Q8_0:
     case GGUF_TYPE_Q8_1:
+    case GGUF_TYPE_IQ3_XXS:
+    case GGUF_TYPE_IQ3_S:
+    case GGUF_TYPE_IQ4_XS:
         return {FillKind::SYMMETRIC, 32, ov::element::i8};
+    case GGUF_TYPE_IQ2_S:
+        return {FillKind::SYMMETRIC, 16, ov::element::i8};
     case GGUF_TYPE_Q6_K:
         return {FillKind::SYMMETRIC, 16, ov::element::i8};
     case GGUF_TYPE_Q8_K:
@@ -805,6 +832,7 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
         // The 2-bit formats (Q2_K/Q2_0) always stay on the decomposition.
         const bool fractional_zp = tensors.zero_point && tensors.zero_point.get_element_type() == ov::element::f16;
         const bool explicit_f32 = node_et == ov::element::u3 || qtype == GGUF_TYPE_Q6_K || qtype == GGUF_TYPE_Q8_1 ||
+                                  tensors.scales.get_element_type() == ov::element::f32 ||
                                   (fractional_zp && node_et.bitwidth() >= 4);
         node = make_compressed(tensors, node_et, explicit_f32);
     }
@@ -814,11 +842,14 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
 
 GgufTensorType gguf_type_from_name(const std::string& quant_type) {
     static const std::unordered_map<std::string, GgufTensorType> names = {
-        {"F32", GGUF_TYPE_F32},   {"F16", GGUF_TYPE_F16},   {"BF16", GGUF_TYPE_BF16},   {"Q4_0", GGUF_TYPE_Q4_0},
-        {"Q4_1", GGUF_TYPE_Q4_1}, {"Q5_0", GGUF_TYPE_Q5_0}, {"Q5_1", GGUF_TYPE_Q5_1},   {"Q8_0", GGUF_TYPE_Q8_0},
-        {"Q8_1", GGUF_TYPE_Q8_1}, {"Q2_K", GGUF_TYPE_Q2_K}, {"Q3_K", GGUF_TYPE_Q3_K},   {"Q4_K", GGUF_TYPE_Q4_K},
-        {"Q5_K", GGUF_TYPE_Q5_K}, {"Q6_K", GGUF_TYPE_Q6_K}, {"Q8_K", GGUF_TYPE_Q8_K},   {"MXFP4", GGUF_TYPE_MXFP4},
-        {"Q1_0", GGUF_TYPE_Q1_0}, {"Q2_0", GGUF_TYPE_Q2_0}, {"PQ2_0", GGUF_TYPE_PQ2_0}, {"PTQ1_0", GGUF_TYPE_PTQ1_0}};
+        {"F32", GGUF_TYPE_F32},     {"F16", GGUF_TYPE_F16},       {"BF16", GGUF_TYPE_BF16},
+        {"Q4_0", GGUF_TYPE_Q4_0},   {"Q4_1", GGUF_TYPE_Q4_1},     {"Q5_0", GGUF_TYPE_Q5_0},
+        {"Q5_1", GGUF_TYPE_Q5_1},   {"Q8_0", GGUF_TYPE_Q8_0},     {"Q8_1", GGUF_TYPE_Q8_1},
+        {"Q2_K", GGUF_TYPE_Q2_K},   {"Q3_K", GGUF_TYPE_Q3_K},     {"Q4_K", GGUF_TYPE_Q4_K},
+        {"Q5_K", GGUF_TYPE_Q5_K},   {"Q6_K", GGUF_TYPE_Q6_K},     {"Q8_K", GGUF_TYPE_Q8_K},
+        {"MXFP4", GGUF_TYPE_MXFP4}, {"Q1_0", GGUF_TYPE_Q1_0},     {"Q2_0", GGUF_TYPE_Q2_0},
+        {"PQ2_0", GGUF_TYPE_PQ2_0}, {"PTQ1_0", GGUF_TYPE_PTQ1_0}, {"IQ3_XXS", GGUF_TYPE_IQ3_XXS},
+        {"IQ3_S", GGUF_TYPE_IQ3_S}, {"IQ2_S", GGUF_TYPE_IQ2_S},   {"IQ4_XS", GGUF_TYPE_IQ4_XS}};
     // Accept ggml's lowercase type names ("q4_0", "q6_K", "f16", ...) as well as the
     // canonical uppercase form.
     auto it = names.find(ov::util::to_upper(quant_type));
@@ -951,7 +982,8 @@ std::shared_ptr<ov::Node> make_weight_node(const ov::Tensor& data,
     }
     case FillKind::SYMMETRIC: {
         ov::Tensor weights(format.weight_element_type, ov::Shape{rows, cols});
-        ov::Tensor scales(ov::element::f16, ov::Shape{rows, sub_blocks_per_row(format.group_size)});
+        const auto scale_type = quant_layout(qtype, name, false)->scale_type;
+        ov::Tensor scales(scale_type, ov::Shape{rows, sub_blocks_per_row(format.group_size)});
         gguf_fill_sym(tensor, weights, scales);
         tensors.weight = weights;
         tensors.scales = scales;

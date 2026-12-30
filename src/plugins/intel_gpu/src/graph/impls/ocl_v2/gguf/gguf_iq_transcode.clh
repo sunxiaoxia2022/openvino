@@ -1,0 +1,153 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#if defined(GGUF_IS_IQ3_XXS)
+// Inner l-loop is fully unrolled so `7*l` / `2*l` / sign-bit masks become compile-time constants.
+// The 8 stores per l target independent `out[]` slots, so no accumulator-chain break is needed
+// here (unlike the streaming dot in fc_gguf_opt.cl which uses 4-way acc).
+inline void FUNC(tq_decode_block)(const __global uchar* blk, __private half* out) {
+    const float d = (float)gguf_transcode_load_f16(blk);
+    const __global uchar* qs = blk + 2;
+    const __global uchar* scales_signs = blk + 2 + 64;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const __global uchar* p4 = scales_signs + 4 * ib32;
+        const uint  aux32 = (uint)p4[0] | ((uint)p4[1] << 8) | ((uint)p4[2] << 16) | ((uint)p4[3] << 24);
+        const float db    = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+        const __global uchar* qsp = qs + 8 * ib32;
+        const int ao_b = 32 * ib32;
+        __attribute__((opencl_unroll_hint))
+        for (int l = 0; l < 4; ++l) {
+            const uchar signs = FUNC(ksigns_iq2xs)[(aux32 >> (7 * l)) & 127u];
+            const uint  g1    = FUNC(iq3xxs_grid)[qsp[2 * l + 0]];
+            const uint  g2    = FUNC(iq3xxs_grid)[qsp[2 * l + 1]];
+            const int   ao    = ao_b + 8 * l;
+            out[ao + 0] = (half)(db * (float)(uchar)( g1        & 0xFFu) * ((signs & 1u  ) ? -1.0f : 1.0f));
+            out[ao + 1] = (half)(db * (float)(uchar)((g1 >>  8) & 0xFFu) * ((signs & 2u  ) ? -1.0f : 1.0f));
+            out[ao + 2] = (half)(db * (float)(uchar)((g1 >> 16) & 0xFFu) * ((signs & 4u  ) ? -1.0f : 1.0f));
+            out[ao + 3] = (half)(db * (float)(uchar)((g1 >> 24) & 0xFFu) * ((signs & 8u  ) ? -1.0f : 1.0f));
+            out[ao + 4] = (half)(db * (float)(uchar)( g2        & 0xFFu) * ((signs & 16u ) ? -1.0f : 1.0f));
+            out[ao + 5] = (half)(db * (float)(uchar)((g2 >>  8) & 0xFFu) * ((signs & 32u ) ? -1.0f : 1.0f));
+            out[ao + 6] = (half)(db * (float)(uchar)((g2 >> 16) & 0xFFu) * ((signs & 64u ) ? -1.0f : 1.0f));
+            out[ao + 7] = (half)(db * (float)(uchar)((g2 >> 24) & 0xFFu) * ((signs & 128u) ? -1.0f : 1.0f));
+        }
+    }
+}
+#endif
+
+#if defined(GGUF_IS_IQ4_XS)
+inline void FUNC(tq_decode_block)(const __global uchar* blk, __private half* out) {
+    const float d = (float)gguf_transcode_load_f16(blk);
+    for (uint group = 0; group < 8; ++group) {
+        const float scale = d * (float)FUNC_CALL(iq4_xs_scale)(blk, group);
+        __attribute__((opencl_unroll_hint))
+        for (uint lane = 0; lane < 16; ++lane) {
+            const uint packed = blk[8 + 16 * group + lane];
+            out[32 * group + lane] = (half)(scale * (float)FUNC_CALL(iq4_xs_code)(packed & 15u));
+            out[32 * group + lane + 16] = (half)(scale * (float)FUNC_CALL(iq4_xs_code)(packed >> 4));
+        }
+    }
+}
+#endif
+
+#if defined(GGUF_IS_IQ3_S)
+// IQ3_S block layout (110 bytes / 256 elements; ggml block_iq3_s). See fc_gguf_opt.cl IQ3_S section
+// for the field-level description. The decoded block is 256 halfs; downstream per-32 requant
+// (REQUANT_GROUP=32) aligns one-to-one with the ib32 sub-block boundary (each ib32 sub-block of
+// 32 elements has its own `db = d * (1 + 2*scale4)` sub-scale).
+
+// Inner l-loop fully unrolled so `2*l` shifts collapse to compile-time constants for the
+// 9-bit index assembly. Independent out[] writes -> no accumulator-chain break needed.
+inline void FUNC(tq_decode_block)(const __global uchar* blk, __private half* out) {
+    const float d = (float)gguf_transcode_load_f16(blk);
+    const __global uchar* qs     = blk + 2;
+    const __global uchar* qh     = blk + 66;
+    const __global uchar* signs  = blk + 74;
+    const __global uchar* scales = blk + 106;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uchar sc_byte = scales[ib32 >> 1];
+        const int   sc4     = (ib32 & 1) ? (int)(sc_byte >> 4) : (int)(sc_byte & 0xF);
+        const float db      = d * (float)(1 + 2 * sc4);
+        const uchar qhb     = qh[ib32];
+        const __global uchar* qsp = qs + 8 * ib32;
+        const __global uchar* sgp = signs + 4 * ib32;
+        const int ao_b = 32 * ib32;
+        __attribute__((opencl_unroll_hint))
+        for (int l = 0; l < 4; ++l) {
+            const uint  idx1 = (uint)qsp[2*l + 0] | ((((uint)qhb >> (2*l    )) & 1u) << 8);
+            const uint  idx2 = (uint)qsp[2*l + 1] | ((((uint)qhb >> (2*l + 1)) & 1u) << 8);
+            const uint  g1   = FUNC(iq3s_grid)[idx1];
+            const uint  g2   = FUNC(iq3s_grid)[idx2];
+            const uchar sb   = sgp[l];
+            const int   ao   = ao_b + 8 * l;
+            out[ao + 0] = (half)(db * (float)(uchar)( g1        & 0xFFu) * ((sb & 1u  ) ? -1.0f : 1.0f));
+            out[ao + 1] = (half)(db * (float)(uchar)((g1 >>  8) & 0xFFu) * ((sb & 2u  ) ? -1.0f : 1.0f));
+            out[ao + 2] = (half)(db * (float)(uchar)((g1 >> 16) & 0xFFu) * ((sb & 4u  ) ? -1.0f : 1.0f));
+            out[ao + 3] = (half)(db * (float)(uchar)((g1 >> 24) & 0xFFu) * ((sb & 8u  ) ? -1.0f : 1.0f));
+            out[ao + 4] = (half)(db * (float)(uchar)( g2        & 0xFFu) * ((sb & 16u ) ? -1.0f : 1.0f));
+            out[ao + 5] = (half)(db * (float)(uchar)((g2 >>  8) & 0xFFu) * ((sb & 32u ) ? -1.0f : 1.0f));
+            out[ao + 6] = (half)(db * (float)(uchar)((g2 >> 16) & 0xFFu) * ((sb & 64u ) ? -1.0f : 1.0f));
+            out[ao + 7] = (half)(db * (float)(uchar)((g2 >> 24) & 0xFFu) * ((sb & 128u) ? -1.0f : 1.0f));
+        }
+    }
+}
+#endif
+
+#if defined(GGUF_IS_IQ2_S)
+// IQ2_S block layout (82 bytes / 256 elements; ggml block_iq2_s). See fc_gguf_opt.cl IQ2_S section
+// for the field-level description. Note: each REQUANT_GROUP=32 = one ib32 sub-block carries TWO
+// independent sub-scales db0/db1 (low/high nibble of scales[ib32]); the transcode_target() maps
+// IQ2_S to i8 so the worst-case ~167:1 in-group dynamic range survives requantisation.
+// l-loop peeled into l=0,1 (db0 for elems 0..15) and l=2,3 (db1 for elems 16..31) so the
+// per-element `(l<2) ? db0 : db1` ternary becomes a compile-time constant per peeled body.
+// Bit-exact vs the literal CPU port: identical FP ops in identical order, only the loop
+// structure changes (each out[] slot receives the same value, written in the same sequence).
+inline void FUNC(tq_decode_block)(const __global uchar* blk, __private half* out) {
+    const float d = (float)gguf_transcode_load_f16(blk);
+    const __global uchar* qs     = blk + 2;
+    const __global uchar* signs  = blk + 34;
+    const __global uchar* qh     = blk + 66;
+    const __global uchar* scales = blk + 74;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uchar sc  = scales[ib32];
+        const float db0 = d * (0.5f + (float)(sc & 0xF)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(sc >> 4))  * 0.25f;
+        const uchar qhb = qh[ib32];
+        const __global uchar* qsp = qs    + 4 * ib32;
+        const __global uchar* sgp = signs + 4 * ib32;
+        const int ao_b = 32 * ib32;
+        // l = 0, 1 -> elems 0..15 use db0.
+        __attribute__((opencl_unroll_hint))
+        for (int l = 0; l < 2; ++l) {
+            const uint  idx = (uint)qsp[l] | (((uint)qhb << (8 - 2 * l)) & 0x300u);
+            const ulong g   = FUNC(iq2s_grid)[idx];
+            const uchar sb  = sgp[l];
+            const int   ao  = ao_b + 8 * l;
+            out[ao + 0] = (half)(db0 * (float)(uchar)( g        & 0xFFu) * ((sb & 1u  ) ? -1.0f : 1.0f));
+            out[ao + 1] = (half)(db0 * (float)(uchar)((g >>  8) & 0xFFu) * ((sb & 2u  ) ? -1.0f : 1.0f));
+            out[ao + 2] = (half)(db0 * (float)(uchar)((g >> 16) & 0xFFu) * ((sb & 4u  ) ? -1.0f : 1.0f));
+            out[ao + 3] = (half)(db0 * (float)(uchar)((g >> 24) & 0xFFu) * ((sb & 8u  ) ? -1.0f : 1.0f));
+            out[ao + 4] = (half)(db0 * (float)(uchar)((g >> 32) & 0xFFu) * ((sb & 16u ) ? -1.0f : 1.0f));
+            out[ao + 5] = (half)(db0 * (float)(uchar)((g >> 40) & 0xFFu) * ((sb & 32u ) ? -1.0f : 1.0f));
+            out[ao + 6] = (half)(db0 * (float)(uchar)((g >> 48) & 0xFFu) * ((sb & 64u ) ? -1.0f : 1.0f));
+            out[ao + 7] = (half)(db0 * (float)(uchar)((g >> 56) & 0xFFu) * ((sb & 128u) ? -1.0f : 1.0f));
+        }
+        // l = 2, 3 -> elems 16..31 use db1.
+        __attribute__((opencl_unroll_hint))
+        for (int l = 2; l < 4; ++l) {
+            const uint  idx = (uint)qsp[l] | (((uint)qhb << (8 - 2 * l)) & 0x300u);
+            const ulong g   = FUNC(iq2s_grid)[idx];
+            const uchar sb  = sgp[l];
+            const int   ao  = ao_b + 8 * l;
+            out[ao + 0] = (half)(db1 * (float)(uchar)( g        & 0xFFu) * ((sb & 1u  ) ? -1.0f : 1.0f));
+            out[ao + 1] = (half)(db1 * (float)(uchar)((g >>  8) & 0xFFu) * ((sb & 2u  ) ? -1.0f : 1.0f));
+            out[ao + 2] = (half)(db1 * (float)(uchar)((g >> 16) & 0xFFu) * ((sb & 4u  ) ? -1.0f : 1.0f));
+            out[ao + 3] = (half)(db1 * (float)(uchar)((g >> 24) & 0xFFu) * ((sb & 8u  ) ? -1.0f : 1.0f));
+            out[ao + 4] = (half)(db1 * (float)(uchar)((g >> 32) & 0xFFu) * ((sb & 16u ) ? -1.0f : 1.0f));
+            out[ao + 5] = (half)(db1 * (float)(uchar)((g >> 40) & 0xFFu) * ((sb & 32u ) ? -1.0f : 1.0f));
+            out[ao + 6] = (half)(db1 * (float)(uchar)((g >> 48) & 0xFFu) * ((sb & 64u ) ? -1.0f : 1.0f));
+            out[ao + 7] = (half)(db1 * (float)(uchar)((g >> 56) & 0xFFu) * ((sb & 128u) ? -1.0f : 1.0f));
+        }
+    }
+}
+#endif

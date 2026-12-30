@@ -17,11 +17,15 @@ public:
         : m_type(type), m_shuffled(shuffled) {
         OPENVINO_ASSERT(engine.runtime_type() == cldnn::runtime_types::ocl && engine.get_device_info().supports_fp16,
                         "GGUF FP16 transcode requires an FP16 OpenCL device");
-        const char* format = type == element::ggufq4k ? "GGUF_Q4_K"
-                             : type == element::ggufq5k ? "GGUF_Q5_K"
-                             : type == element::ggufq6k ? "GGUF_Q6_K"
-                             : type == element::ggufq80 ? "GGUF_Q8_0"
-                                                        : nullptr;
+        const char* format = type == element::ggufq4k        ? "GGUF_Q4_K"
+                             : type == element::ggufq5k      ? "GGUF_Q5_K"
+                             : type == element::ggufq6k      ? "GGUF_Q6_K"
+                             : type == element::ggufq80      ? "GGUF_Q8_0"
+                             : type == element::gguf_iq2_s   ? "GGUF_IS_IQ2_S"
+                             : type == element::gguf_iq3_xxs ? "GGUF_IS_IQ3_XXS"
+                             : type == element::gguf_iq3_s   ? "GGUF_IS_IQ3_S"
+                             : type == element::gguf_iq4_xs  ? "GGUF_IS_IQ4_XS"
+                                                             : nullptr;
         OPENVINO_ASSERT(format, "Unsupported GGUF FP16 transcode weight type: ", type);
         const auto source = SourcesDB::get_kernel_template("gguf_weight_transcode");
         const auto options = std::string("-cl-std=CL1.2 -D") + format +

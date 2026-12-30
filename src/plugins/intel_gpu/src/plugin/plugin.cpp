@@ -242,8 +242,10 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
     auto start = Time::now();
     auto& engine = context->get_engine();
     const auto& device = engine.get_device_info();
-    const bool native_candidate = engine.runtime_type() == cldnn::runtime_types::ocl &&
-                                  device.gfx_ver.major == 30 && device.supports_fp16 && device.supports_immad;
+    const bool packed_iq = has_packed_iq_weights(*model);
+    const bool disable_packed_iq = packed_iq && std::getenv("OV_GPU_DISABLE_PACKED_IQ") != nullptr;
+    const bool native_candidate = engine.runtime_type() == cldnn::runtime_types::ocl && device.supports_fp16 && device.supports_immad && !disable_packed_iq &&
+                                  (device.gfx_ver.major == 30 || packed_iq);
     const bool subgroups = device.supports_intel_subgroups && device.supports_intel_subgroups_short;
     const bool fp16 = config.get_inference_precision() == ov::element::f16;
     const bool trace_gguf_moe = std::getenv("OV_GPU_GGUF_MOE_TRACE") != nullptr;

@@ -22,7 +22,7 @@ constexpr size_t idx(Type_t e) noexcept {
 }
 
 // Update it when new type is added
-constexpr size_t enum_types_size = idx(ggufptq10) + 1;
+constexpr size_t enum_types_size = idx(gguf_iq4_xs) + 1;
 
 template <class Array>
 constexpr TypeInfo type_info(size_t bitwidth,
@@ -94,6 +94,10 @@ constexpr auto ggufq10_aliases = util::make_array("GGUFQ10", "GGUF_Q1_0");
 constexpr auto ggufq20_aliases = util::make_array("GGUFQ20", "GGUF_Q2_0");
 constexpr auto ggufpq20_aliases = util::make_array("GGUFPQ20", "GGUF_PQ2_0");
 constexpr auto ggufptq10_aliases = util::make_array("GGUFPTQ10", "GGUF_PTQ1_0");
+constexpr auto gguf_iq2_s_aliases = util::make_array("GGUF_IQ2_S");
+constexpr auto gguf_iq3_xxs_aliases = util::make_array("GGUF_IQ3_XXS");
+constexpr auto gguf_iq3_s_aliases = util::make_array("GGUF_IQ3_S");
+constexpr auto gguf_iq4_xs_aliases = util::make_array("GGUF_IQ4_XS");
 constexpr auto ggufmxfp4_aliases = util::make_array("GGUFMXFP4", "GGUF_MXFP4");
 
 static constexpr std::array<TypeInfo, enum_types_size> types_info = {
@@ -140,6 +144,10 @@ static constexpr std::array<TypeInfo, enum_types_size> types_info = {
     block_type_info(64, 18, "ggufq20", ggufq20_aliases),                                          // ggufq20
     block_type_info(128, 34, "ggufpq20", ggufpq20_aliases),                                       // ggufpq20
     block_type_info(128, 28, "ggufptq10", ggufptq10_aliases),                                     // ggufptq10
+    block_type_info(256, 82, "gguf_iq2_s", gguf_iq2_s_aliases),
+    block_type_info(256, 98, "gguf_iq3_xxs", gguf_iq3_xxs_aliases),
+    block_type_info(256, 110, "gguf_iq3_s", gguf_iq3_s_aliases),
+    block_type_info(256, 136, "gguf_iq4_xs", gguf_iq4_xs_aliases),
 };
 
 constexpr bool validate_types_info(decltype(types_info)& info, size_t i = 0) {
@@ -152,7 +160,7 @@ static_assert(
         for (size_t index = 0; index < types_info.size(); ++index) {
             const auto type = static_cast<Type_t>(index);
             const auto& info = types_info[index];
-            const bool is_gguf = type >= Type_t::ggufq40 && type <= Type_t::ggufptq10;
+            const bool is_gguf = type >= Type_t::ggufq40 && type <= Type_t::gguf_iq4_xs;
             if (is_gguf != (info.m_block_elem_count != 0) || is_gguf != (info.m_block_byte_size != 0) ||
                 (is_gguf && is_byte_type(type))) {
                 return false;
@@ -314,7 +322,9 @@ OPENVINO_API EnumNames<element::Type_t>& EnumNames<element::Type_t>::get() {
                                     {"ggufq51", element::ggufq51},         {"ggufq81", element::ggufq81},
                                     {"ggufq8k", element::ggufq8k},         {"ggufq10", element::ggufq10},
                                     {"ggufq20", element::ggufq20},         {"ggufpq20", element::ggufpq20},
-                                    {"ggufptq10", element::ggufptq10},     {"ggufmxfp4", element::ggufmxfp4}});
+                                    {"ggufptq10", element::ggufptq10},     {"ggufmxfp4", element::ggufmxfp4},
+                                    {"gguf_iq2_s", element::gguf_iq2_s},   {"gguf_iq3_xxs", element::gguf_iq3_xxs},
+                                    {"gguf_iq3_s", element::gguf_iq3_s},   {"gguf_iq4_xs", element::gguf_iq4_xs}});
     return enum_names;
 }
 

@@ -55,10 +55,84 @@ using ov_gguf_test::load_npy;
 
 TEST(GGUFDequant, PackedWeightSizeUsesDiskBlocks) {
     EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_Q4_K, {2, 256}), 288);
+    EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_IQ3_XXS, {2, 256}), 196);
+    EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_IQ2_S, {2, 256}), 164);
+    EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_IQ3_S, {2, 256}), 220);
+    EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_IQ4_XS, {2, 256}), 272);
     EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_Q8_1, {0, 32}), 0);
     EXPECT_THROW(gguf_packed_byte_size(GGUF_TYPE_Q4_K, {2, 128}), ov::Exception);
     EXPECT_THROW(gguf_packed_byte_size(GGUF_TYPE_Q4_K, {std::numeric_limits<size_t>::max(), 256}), ov::Exception);
     EXPECT_THROW(gguf_packed_byte_size(GGUF_TYPE_F32, {std::numeric_limits<size_t>::max()}), ov::Exception);
+}
+
+TEST(GGUFDequant, UnpacksIq3XxsGridSignsAndScales) {
+    ov::Tensor bytes(ov::element::u8, {98});
+    auto* payload = bytes.data<uint8_t>();
+    std::fill_n(payload, 98, 0);
+    payload[1] = 0x3c;
+    payload[2] = 1;
+    payload[66] = 1;
+    payload[69] = 0x30;
+    const ov::Shape shape{1, 256};
+    const std::string name = "projection.weight";
+    const GgufWeightView source{bytes, shape, GGUF_TYPE_IQ3_XXS, name};
+    auto output = allocate_gguf_weight(source, shape);
+    unpack_gguf_weight_into(source, output);
+
+    ASSERT_EQ(output.scales.get_element_type(), ov::element::f32);
+    EXPECT_FLOAT_EQ(output.scales.data<float>()[0], 1.75f);
+    EXPECT_FLOAT_EQ(output.scales.data<float>()[1], 0.25f);
+    const auto* values = output.weight.data<int8_t>();
+    EXPECT_EQ(values[0], -20);
+    EXPECT_EQ(values[7], -4);
+    EXPECT_EQ(values[8], 4);
+}
+
+TEST(GGUFDequant, UnpacksIq2SAndIq3SWithExplicitSignBytes) {
+    const ov::Shape shape{1, 256};
+    const std::string name = "projection.weight";
+    for (const auto type : {GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_S}) {
+        const bool iq2 = type == GGUF_TYPE_IQ2_S;
+        const size_t size = iq2 ? 82 : 110;
+        ov::Tensor bytes(ov::element::u8, {size});
+        auto* payload = bytes.data<uint8_t>();
+        std::fill_n(payload, size, 0);
+        payload[1] = 0x3c;
+        payload[2] = 1;
+        payload[iq2 ? 34 : 74] = 1;
+        payload[iq2 ? 74 : 106] = 0x21;
+        const GgufWeightView source{bytes, shape, type, name};
+        auto output = allocate_gguf_weight(source, shape);
+        unpack_gguf_weight_into(source, output);
+
+        ASSERT_EQ(output.scales.get_element_type(), ov::element::f32);
+        EXPECT_FLOAT_EQ(output.scales.data<float>()[0], iq2 ? 0.375f : 3.f);
+        EXPECT_FLOAT_EQ(output.scales.data<float>()[1], iq2 ? 0.625f : 5.f);
+        EXPECT_EQ(output.weight.data<int8_t>()[0], iq2 ? -43 : -3);
+        EXPECT_EQ(output.weight.data<int8_t>()[1], iq2 ? 8 : 1);
+    }
+}
+
+TEST(GGUFDequant, UnpacksIq4XsNibblesAndSignedScales) {
+    ov::Tensor bytes(ov::element::u8, {136});
+    auto* payload = bytes.data<uint8_t>();
+    std::fill_n(payload, 136, 0);
+    payload[1] = 0x3c;
+    payload[2] = 2;
+    payload[4] = 1;
+    payload[8] = 0xf0;
+    const ov::Shape shape{1, 256};
+    const std::string name = "projection.weight";
+    const GgufWeightView source{bytes, shape, GGUF_TYPE_IQ4_XS, name};
+    auto output = allocate_gguf_weight(source, shape);
+    unpack_gguf_weight_into(source, output);
+
+    ASSERT_EQ(output.scales.get_element_type(), ov::element::f32);
+    EXPECT_FLOAT_EQ(output.scales.data<float>()[0], 1.f);
+    EXPECT_FLOAT_EQ(output.scales.data<float>()[1], -32.f);
+    const auto* values = output.weight.data<int8_t>();
+    EXPECT_EQ(values[0], -127);
+    EXPECT_EQ(values[16], 113);
 }
 
 TEST(GGUFDequant, FileWeightUnpackRejectsTruncatedPayload) {

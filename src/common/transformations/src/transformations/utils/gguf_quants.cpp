@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <sstream>
 #include <utility>
 
+#include "gguf_iq_grids.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
@@ -1080,9 +1082,141 @@ void gguf_fill_q2_0(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tenso
     });
 }
 
-// Symmetric types (Q1_0, Q4_0, Q8_0, Q8_1, Q5_0, Q6_K, Q3_K): fill weights + scales (f16), no
-// zero-point. Q8_K uses f32 scales and is handled by a separate overload dispatched on
-// tensor.type.
+static void fill_iq3_xxs(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
+    static constexpr uint32_t grid[] = {
+        0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414, 0x04041c0c,
+        0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14, 0x040c140c, 0x040c142c,
+        0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404, 0x04140414, 0x04140424, 0x04140c0c,
+        0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e, 0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c,
+        0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c, 0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e,
+        0x04243e1c, 0x04243e2c, 0x042c040c, 0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04,
+        0x043e0c24, 0x043e0c34, 0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c,
+        0x0c04141c, 0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+        0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04, 0x0c143e14,
+        0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c, 0x0c24042c, 0x0c242c04,
+        0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414, 0x0c3e2404, 0x14040404, 0x14040414,
+        0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434, 0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c,
+        0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c, 0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404,
+        0x14140414, 0x14140c0c, 0x14140c3e, 0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c,
+        0x141c0c04, 0x141c0c24, 0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c,
+        0x142c3e24, 0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+        0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c, 0x1c0c2424,
+        0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14, 0x1c1c0c0c, 0x1c1c1c1c,
+        0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414, 0x1c2c2c2c, 0x1c340c24, 0x1c341c34,
+        0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e, 0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e,
+        0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404, 0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424,
+        0x24242c0c, 0x24243424, 0x242c142c, 0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04,
+        0x2c040c14, 0x2c04240c, 0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14,
+        0x2c143e14, 0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+        0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c, 0x340c340c,
+        0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14, 0x34341c1c, 0x343e041c,
+        0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14, 0x3e042c14, 0x3e0c1434, 0x3e0c2404,
+        0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c, 0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c,
+        0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+    };
+    constexpr size_t block_size = 98;
+    constexpr size_t groups_per_block = 8;
+    constexpr size_t group_size = 32;
+    auto* weights = weights_arr.data<int8_t>();
+    auto* scales = scales_arr.data<float>();
+    ov::parallel_for(tensor.num_weights / (groups_per_block * group_size), [&](size_t index) {
+        const auto* block = tensor.weights_data + index * block_size;
+        const auto scale_bits = static_cast<uint16_t>(block[0] | (block[1] << 8));
+        const float base_scale = ov::float16::from_bits(scale_bits);
+        for (size_t group = 0; group < groups_per_block; ++group) {
+            const auto* codes = block + 2 + group * 8;
+            const auto* packed = block + 66 + group * 4;
+            const auto metadata = uint32_t{packed[0]} | (uint32_t{packed[1]} << 8) | (uint32_t{packed[2]} << 16) |
+                                  (uint32_t{packed[3]} << 24);
+            const size_t group_index = index * groups_per_block + group;
+            scales[group_index] = base_scale * (0.5f + (metadata >> 28)) * 0.5f;
+            for (size_t octet = 0; octet < 4; ++octet) {
+                const auto sign_code = (metadata >> (7 * octet)) & 127u;
+                const auto signs = sign_code | ((std::popcount(sign_code) & 1u) << 7);
+                for (size_t lane = 0; lane < 8; ++lane) {
+                    const auto packed_grid = grid[codes[2 * octet + lane / 4]];
+                    const auto magnitude = static_cast<int8_t>((packed_grid >> (8 * (lane % 4))) & 255u);
+                    weights[group_index * group_size + octet * 8 + lane] =
+                        (signs & (1u << lane)) ? -magnitude : magnitude;
+                }
+            }
+        }
+    });
+}
+
+template <bool iq2>
+static void fill_iq_s(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
+    constexpr size_t block_size = iq2 ? 82 : 110;
+    constexpr size_t groups_per_block = 8;
+    constexpr size_t group_size = 32;
+    auto* weights = weights_arr.data<int8_t>();
+    auto* scales = scales_arr.data<float>();
+    ov::parallel_for(tensor.num_weights / (groups_per_block * group_size), [&](size_t index) {
+        const auto* block = tensor.weights_data + index * block_size;
+        const auto scale_bits = static_cast<uint16_t>(block[0] | (block[1] << 8));
+        const float base_scale = ov::float16::from_bits(scale_bits);
+        for (size_t group = 0; group < groups_per_block; ++group) {
+            const size_t group_index = index * groups_per_block + group;
+            const auto upper_indices = static_cast<unsigned>(block[66 + group]);
+            const auto* codes = block + 2 + group * (iq2 ? 4 : 8);
+            const auto* signs = block + (iq2 ? 34 : 74) + group * 4;
+            auto* values = weights + group_index * group_size;
+            if constexpr (iq2) {
+                const auto scale_codes = block[74 + group];
+                scales[2 * group_index] = base_scale * (0.5f + (scale_codes & 15)) * 0.25f;
+                scales[2 * group_index + 1] = base_scale * (0.5f + (scale_codes >> 4)) * 0.25f;
+                for (size_t octet = 0; octet < 4; ++octet) {
+                    const auto grid_index = codes[octet] | (((upper_indices >> (2 * octet)) & 3u) << 8);
+                    const auto packed_grid = iq2s_grid[grid_index];
+                    for (size_t lane = 0; lane < 8; ++lane) {
+                        const auto magnitude = static_cast<int8_t>((packed_grid >> (8 * lane)) & 255u);
+                        values[octet * 8 + lane] = (signs[octet] & (1u << lane)) ? -magnitude : magnitude;
+                    }
+                }
+            } else {
+                const auto scale_code = (block[106 + group / 2] >> (4 * (group % 2))) & 15;
+                scales[group_index] = base_scale * (1 + 2 * scale_code);
+                for (size_t quartet = 0; quartet < 8; ++quartet) {
+                    const auto grid_index = codes[quartet] | (((upper_indices >> quartet) & 1u) << 8);
+                    const auto packed_grid = iq3s_grid[grid_index];
+                    for (size_t lane = 0; lane < 4; ++lane) {
+                        const auto magnitude = static_cast<int8_t>((packed_grid >> (8 * lane)) & 255u);
+                        const auto sign = (quartet % 2) * 4 + lane;
+                        values[quartet * 4 + lane] = (signs[quartet / 2] & (1u << sign)) ? -magnitude : magnitude;
+                    }
+                }
+            }
+        }
+    });
+}
+
+static void fill_iq4_xs(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
+    constexpr int8_t grid[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    constexpr size_t block_size = 136;
+    constexpr size_t groups_per_block = 8;
+    constexpr size_t group_size = 32;
+    auto* weights = weights_arr.data<int8_t>();
+    auto* scales = scales_arr.data<float>();
+    ov::parallel_for(tensor.num_weights / (groups_per_block * group_size), [&](size_t index) {
+        const auto* block = tensor.weights_data + index * block_size;
+        const auto scale_bits = static_cast<uint16_t>(block[0] | (block[1] << 8));
+        const float base_scale = ov::float16::from_bits(scale_bits);
+        const auto scales_high = static_cast<unsigned>(block[2] | (block[3] << 8));
+        for (size_t group = 0; group < groups_per_block; ++group) {
+            const auto low = (block[4 + group / 2] >> (4 * (group % 2))) & 15;
+            const auto high = (scales_high >> (2 * group)) & 3;
+            const size_t group_index = index * groups_per_block + group;
+            scales[group_index] = base_scale * (static_cast<int>(low | (high << 4)) - 32);
+            const auto* codes = block + 8 + group * 16;
+            auto* values = weights + group_index * group_size;
+            for (size_t lane = 0; lane < group_size / 2; ++lane) {
+                values[lane] = grid[codes[lane] & 15];
+                values[lane + group_size / 2] = grid[codes[lane] >> 4];
+            }
+        }
+    });
+}
+
 void gguf_fill_sym(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales) {
     switch (tensor.type) {
     case GGUF_TYPE_Q1_0:
@@ -1101,6 +1235,14 @@ void gguf_fill_sym(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& sc
         return fill_q3_k(tensor, weights, scales);
     case GGUF_TYPE_Q8_K:
         return fill_q8_k(tensor, weights, scales);
+    case GGUF_TYPE_IQ3_XXS:
+        return fill_iq3_xxs(tensor, weights, scales);
+    case GGUF_TYPE_IQ2_S:
+        return fill_iq_s<true>(tensor, weights, scales);
+    case GGUF_TYPE_IQ3_S:
+        return fill_iq_s<false>(tensor, weights, scales);
+    case GGUF_TYPE_IQ4_XS:
+        return fill_iq4_xs(tensor, weights, scales);
     default:
         OPENVINO_THROW("Unsupported tensor type in 'gguf_fill_sym': ", tensor.type);
     }

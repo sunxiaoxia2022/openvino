@@ -174,6 +174,9 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/gguf_weight_shuffle.cl
     ${CMAKE_CURRENT_LIST_DIR}/gguf_activation_quantize.cl
     ${CMAKE_CURRENT_LIST_DIR}/gguf_weight_transcode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/gguf/gguf_iq_tables.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/gguf/gguf_iq_dot.clh
+    ${CMAKE_CURRENT_LIST_DIR}/gguf/gguf_iq_transcode.clh
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_bfyx_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cl

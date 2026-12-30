@@ -224,6 +224,9 @@ inline float FUNC(gguf_block_dot)(OPTIONAL_SHAPE_INFO_ARG const __global uchar* 
 
 
 
+#include "gguf/gguf_iq_tables.hpp"
+#include "gguf/gguf_iq_dot.clh"
+
 // NROW = number of output rows one subgroup owns (register/multi-row blocking). For the M=1 decode
 // GEMV every output row re-reads the SAME activation slice A[bm, :]; owning NROW rows lets the kernel
 // stripe each K-block once and reuse the (L2-resident) activation across the NROW per-row dot products,

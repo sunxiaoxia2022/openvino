@@ -80,6 +80,10 @@ enum class Type_t {
     ggufq20,    //!< GGUF Q2_0 packed weight blocks
     ggufpq20,   //!< GGUF PQ2_0 packed weight blocks
     ggufptq10,  //!< GGUF PTQ1_0 packed weight blocks
+    gguf_iq2_s,
+    gguf_iq3_xxs,
+    gguf_iq3_s,
+    gguf_iq4_xs,
 };
 
 /// \brief Base class to define element type
@@ -252,6 +256,10 @@ inline constexpr Type ggufq10(Type_t::ggufq10);      //!< GGUF Q1_0 storage type
 inline constexpr Type ggufq20(Type_t::ggufq20);      //!< GGUF Q2_0 storage type
 inline constexpr Type ggufpq20(Type_t::ggufpq20);    //!< GGUF PQ2_0 storage type
 inline constexpr Type ggufptq10(Type_t::ggufptq10);  //!< GGUF PTQ1_0 storage type
+inline constexpr Type gguf_iq2_s(Type_t::gguf_iq2_s);
+inline constexpr Type gguf_iq3_xxs(Type_t::gguf_iq3_xxs);
+inline constexpr Type gguf_iq3_s(Type_t::gguf_iq3_s);
+inline constexpr Type gguf_iq4_xs(Type_t::gguf_iq4_xs);
 /// @}
 
 template <class T>

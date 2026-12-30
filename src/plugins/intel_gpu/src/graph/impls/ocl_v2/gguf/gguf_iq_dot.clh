@@ -1,0 +1,194 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#if defined(GGUF_IS_IQ4_XS)
+inline float FUNC(gguf_block_dot)(OPTIONAL_SHAPE_INFO_ARG const __global uchar* blk,
+                                  const __global INPUT0_TYPE* A,
+                                  const uint bm,
+                                  const uint k0) {
+    const float d = (float)FUNC_CALL(gguf_load_f16)(blk);
+    float lower = 0.0f, upper = 0.0f;
+    for (uint group = 0; group < 8; ++group) {
+        const float scale = d * (float)FUNC_CALL(iq4_xs_scale)(blk, group);
+        const uint base = k0 + 32 * group;
+        __attribute__((opencl_unroll_hint))
+        for (uint lane = 0; lane < 16; ++lane) {
+            const uint packed = blk[8 + 16 * group + lane];
+            lower += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, base + lane) *
+                     (scale * (float)FUNC_CALL(iq4_xs_code)(packed & 15u));
+            upper += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, base + lane + 16) *
+                     (scale * (float)FUNC_CALL(iq4_xs_code)(packed >> 4));
+        }
+    }
+    return lower + upper;
+}
+#endif
+
+#if defined(GGUF_IS_IQ3_XXS)
+// IQ3_XXS streaming dot. Optimisations vs the literal CPU port (same final value, FP-reorder only):
+//   * Four parallel accumulators round-robin over the 8 grid bytes per l-iter -- breaks the
+//     256-FMA serial chain into four 64-FMA chains (same idiom as the Q6_K decode above; the
+//     same trick gave Q6_K +27% on B580). The per-iter unpack work (grid lookups, sign LUT,
+//     uchar byte extracts) is identical, so the four chains pipeline cleanly.
+//   * Inner l-loop hinted to fully unroll so `7*l`, `2*l`, and sign-bit masks collapse to
+//     compile-time constants -> the 8 grid lookups + sign extracts schedule together.
+inline float FUNC(gguf_block_dot)(OPTIONAL_SHAPE_INFO_ARG const __global uchar* blk,
+                                  const __global INPUT0_TYPE* A,
+                                  const uint bm,
+                                  const uint k0) {
+    const float d = (float)FUNC_CALL(gguf_load_f16)(blk);
+    const __global uchar* qs = blk + 2;
+    const __global uchar* scales_signs = blk + 2 + 64;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const __global uchar* p4 = scales_signs + 4 * ib32;
+        const uint aux32 = (uint)p4[0] | ((uint)p4[1] << 8) | ((uint)p4[2] << 16) | ((uint)p4[3] << 24);
+        const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+        const __global uchar* qsp = qs + 8 * ib32;
+        const uint ai_b = 32u * (uint)ib32;
+        __attribute__((opencl_unroll_hint))
+        for (int l = 0; l < 4; ++l) {
+            const uchar signs = FUNC(ksigns_iq2xs)[(aux32 >> (7 * l)) & 127u];
+            const uint  g1    = FUNC(iq3xxs_grid)[qsp[2 * l + 0]];
+            const uint  g2    = FUNC(iq3xxs_grid)[qsp[2 * l + 1]];
+            const uint  ai    = ai_b + 8u * (uint)l;
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 0u) * (db * (float)(uchar)( g1        & 0xFFu) * ((signs & 1u  ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 1u) * (db * (float)(uchar)((g1 >>  8) & 0xFFu) * ((signs & 2u  ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 2u) * (db * (float)(uchar)((g1 >> 16) & 0xFFu) * ((signs & 4u  ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 3u) * (db * (float)(uchar)((g1 >> 24) & 0xFFu) * ((signs & 8u  ) ? -1.0f : 1.0f));
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 4u) * (db * (float)(uchar)( g2        & 0xFFu) * ((signs & 16u ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 5u) * (db * (float)(uchar)((g2 >>  8) & 0xFFu) * ((signs & 32u ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 6u) * (db * (float)(uchar)((g2 >> 16) & 0xFFu) * ((signs & 64u ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 7u) * (db * (float)(uchar)((g2 >> 24) & 0xFFu) * ((signs & 128u) ? -1.0f : 1.0f));
+        }
+    }
+    return acc0 + acc1 + acc2 + acc3;
+}
+#endif
+
+#if defined(GGUF_IS_IQ3_S)
+// IQ3_S block layout (110 bytes / 256 elements; ggml block_iq3_s):
+//   d:      blk[0..2]    (ggml_half scale)
+//   qs:     blk[2..66]   (64 bytes, low 8 bits of 64 grid indices, 8 per ib32 sub-block)
+//   qh:     blk[66..74]  (8 bytes, 9th bit (MSB) of every index, 1 byte per ib32)
+//   signs:  blk[74..106] (32 bytes, 4 sign bytes per ib32; bit j masks element j of an 8-wide quartet)
+//   scales: blk[106..110](4 bytes; 8 4-bit per-ib32 scales packed two-per-byte)
+// Per-ib32 sub-scale db = d * (1 + 2 * scale_nibble); each ib32 owns 32 logical elements.
+// Grid is 512-entry (9-bit index) vs IQ3_XXS's 256-entry; sign byte is used directly (no ksigns LUT).
+
+// Optimisations vs the literal CPU port (same final value, FP-reorder only):
+//   * Four parallel accumulators round-robin over the 8 grid bytes per l-iter (Q6_K idiom).
+//   * Inner l-loop hinted to fully unroll so `2*l` shifts and qsp[2*l] indices collapse to
+//     compile-time constants for the 9-bit index assembly.
+inline float FUNC(gguf_block_dot)(OPTIONAL_SHAPE_INFO_ARG const __global uchar* blk,
+                                  const __global INPUT0_TYPE* A,
+                                  const uint bm,
+                                  const uint k0) {
+    const float d = (float)FUNC_CALL(gguf_load_f16)(blk);
+    const __global uchar* qs     = blk + 2;
+    const __global uchar* qh     = blk + 66;
+    const __global uchar* signs  = blk + 74;
+    const __global uchar* scales = blk + 106;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uchar sc_byte = scales[ib32 >> 1];
+        const int   sc4     = (ib32 & 1) ? (int)(sc_byte >> 4) : (int)(sc_byte & 0xF);
+        const float db      = d * (float)(1 + 2 * sc4);
+        const uchar qhb     = qh[ib32];
+        const __global uchar* qsp = qs + 8 * ib32;
+        const __global uchar* sgp = signs + 4 * ib32;
+        const uint ai_b = 32u * (uint)ib32;
+        __attribute__((opencl_unroll_hint))
+        for (int l = 0; l < 4; ++l) {
+            const uint  idx1 = (uint)qsp[2*l + 0] | ((((uint)qhb >> (2*l    )) & 1u) << 8);
+            const uint  idx2 = (uint)qsp[2*l + 1] | ((((uint)qhb >> (2*l + 1)) & 1u) << 8);
+            const uint  g1   = FUNC(iq3s_grid)[idx1];
+            const uint  g2   = FUNC(iq3s_grid)[idx2];
+            const uchar sb   = sgp[l];
+            const uint  ai   = ai_b + 8u * (uint)l;
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 0u) * (db * (float)(uchar)( g1        & 0xFFu) * ((sb & 1u  ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 1u) * (db * (float)(uchar)((g1 >>  8) & 0xFFu) * ((sb & 2u  ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 2u) * (db * (float)(uchar)((g1 >> 16) & 0xFFu) * ((sb & 4u  ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 3u) * (db * (float)(uchar)((g1 >> 24) & 0xFFu) * ((sb & 8u  ) ? -1.0f : 1.0f));
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 4u) * (db * (float)(uchar)( g2        & 0xFFu) * ((sb & 16u ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 5u) * (db * (float)(uchar)((g2 >>  8) & 0xFFu) * ((sb & 32u ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 6u) * (db * (float)(uchar)((g2 >> 16) & 0xFFu) * ((sb & 64u ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 7u) * (db * (float)(uchar)((g2 >> 24) & 0xFFu) * ((sb & 128u) ? -1.0f : 1.0f));
+        }
+    }
+    return acc0 + acc1 + acc2 + acc3;
+}
+#endif
+
+#if defined(GGUF_IS_IQ2_S)
+// IQ2_S block layout (82 bytes / 256 elements; ggml block_iq2_s):
+//   d:      blk[0..2]    (ggml_half super-scale)
+//   qs:     blk[2..34]   (32 bytes; 4 per ib32; low 8 bits of a 10-bit grid index)
+//   signs:  blk[34..66]  (32 bytes; 4 per ib32; bit j masks element j of the 8-wide grid word)
+//   qh:     blk[66..74]  (8 bytes; 1 per ib32; carries the 2 high bits of each of the 4 indices,
+//                          extracted as `(qh[ib32] << (8 - 2*l)) & 0x300`)
+//   scales: blk[74..82]  (8 bytes; 1 per ib32; low nibble => db0 for l=0,1 (elems 0..15),
+//                          high nibble => db1 for l=2,3 (elems 16..31)); db = d*(0.5+nibble)*0.25.
+// Grid is 1024-entry uint64 (8 packed unsigned magnitudes per row; values in {8, 25, 43}); access
+// it as `ulong` (matches CONST_ARRAY_DECL = __constant size_t). Sign byte is consumed directly --
+// no ksigns_iq2xs LUT here (the IQ3_XXS-style aux32-sign packing does not apply).
+// Optimisations vs the literal CPU port (same final value, FP-reorder only):
+//   * Four parallel accumulators round-robin over the 8 grid bytes per l-iter (Q6_K idiom).
+//   * The l-loop is peeled into l=0,1 (use db0) and l=2,3 (use db1) so the per-element
+//     `(l<2) ? db0 : db1` ternary becomes a compile-time constant inside each peeled body.
+//   * Both peeled halves are fully unrolled so qsp[l]/sgp[l]/(qhb<<(8-2*l)) folds away.
+inline float FUNC(gguf_block_dot)(OPTIONAL_SHAPE_INFO_ARG const __global uchar* blk,
+                                  const __global INPUT0_TYPE* A,
+                                  const uint bm,
+                                  const uint k0) {
+    const float d = (float)FUNC_CALL(gguf_load_f16)(blk);
+    const __global uchar* qs     = blk + 2;
+    const __global uchar* signs  = blk + 34;
+    const __global uchar* qh     = blk + 66;
+    const __global uchar* scales = blk + 74;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uchar sc  = scales[ib32];
+        const float db0 = d * (0.5f + (float)(sc & 0xF)) * 0.25f;  // elems 0..15 (l = 0, 1)
+        const float db1 = d * (0.5f + (float)(sc >> 4))  * 0.25f;  // elems 16..31 (l = 2, 3)
+        const uchar qhb = qh[ib32];
+        const __global uchar* qsp = qs    + 4 * ib32;
+        const __global uchar* sgp = signs + 4 * ib32;
+        const uint ai_b = 32u * (uint)ib32;
+        // l = 0, 1 -> elems 0..15 use db0.
+        __attribute__((opencl_unroll_hint))
+        for (int l = 0; l < 2; ++l) {
+            const uint  idx = (uint)qsp[l] | (((uint)qhb << (8 - 2 * l)) & 0x300u);
+            const ulong g   = FUNC(iq2s_grid)[idx];
+            const uchar sb  = sgp[l];
+            const uint  ai  = ai_b + 8u * (uint)l;
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 0u) * (db0 * (float)(uchar)( g        & 0xFFu) * ((sb & 1u  ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 1u) * (db0 * (float)(uchar)((g >>  8) & 0xFFu) * ((sb & 2u  ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 2u) * (db0 * (float)(uchar)((g >> 16) & 0xFFu) * ((sb & 4u  ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 3u) * (db0 * (float)(uchar)((g >> 24) & 0xFFu) * ((sb & 8u  ) ? -1.0f : 1.0f));
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 4u) * (db0 * (float)(uchar)((g >> 32) & 0xFFu) * ((sb & 16u ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 5u) * (db0 * (float)(uchar)((g >> 40) & 0xFFu) * ((sb & 32u ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 6u) * (db0 * (float)(uchar)((g >> 48) & 0xFFu) * ((sb & 64u ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 7u) * (db0 * (float)(uchar)((g >> 56) & 0xFFu) * ((sb & 128u) ? -1.0f : 1.0f));
+        }
+        // l = 2, 3 -> elems 16..31 use db1.
+        __attribute__((opencl_unroll_hint))
+        for (int l = 2; l < 4; ++l) {
+            const uint  idx = (uint)qsp[l] | (((uint)qhb << (8 - 2 * l)) & 0x300u);
+            const ulong g   = FUNC(iq2s_grid)[idx];
+            const uchar sb  = sgp[l];
+            const uint  ai  = ai_b + 8u * (uint)l;
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 0u) * (db1 * (float)(uchar)( g        & 0xFFu) * ((sb & 1u  ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 1u) * (db1 * (float)(uchar)((g >>  8) & 0xFFu) * ((sb & 2u  ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 2u) * (db1 * (float)(uchar)((g >> 16) & 0xFFu) * ((sb & 4u  ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 3u) * (db1 * (float)(uchar)((g >> 24) & 0xFFu) * ((sb & 8u  ) ? -1.0f : 1.0f));
+            acc0 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 4u) * (db1 * (float)(uchar)((g >> 32) & 0xFFu) * ((sb & 16u ) ? -1.0f : 1.0f));
+            acc1 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 5u) * (db1 * (float)(uchar)((g >> 40) & 0xFFu) * ((sb & 32u ) ? -1.0f : 1.0f));
+            acc2 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 6u) * (db1 * (float)(uchar)((g >> 48) & 0xFFu) * ((sb & 64u ) ? -1.0f : 1.0f));
+            acc3 += FUNC_CALL(gguf_load_activation)(OPTIONAL_SHAPE_INFO_TENSOR A, bm, k0 + ai + 7u) * (db1 * (float)(uchar)((g >> 56) & 0xFFu) * ((sb & 128u) ? -1.0f : 1.0f));
+        }
+    }
+    return acc0 + acc1 + acc2 + acc3;
+}
+#endif

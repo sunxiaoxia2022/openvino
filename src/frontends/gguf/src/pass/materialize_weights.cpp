@@ -208,6 +208,7 @@ GgufWeight source_rows(const GgufWeight& source, size_t first, size_t count) {
 
 bool can_preserve(const GgufWeight& source) {
     return source.native && !source.shape.empty() && source.shape.size() <= 4 &&
+           !(source.qtype == GGUF_TYPE_Q3_K && source.source_name == "token_embd.weight") &&
            std::none_of(source.shape.begin(),
                         source.shape.end(),
                         [](size_t extent) {

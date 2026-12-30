@@ -82,6 +82,14 @@ const char* gguf_format_flag(element::Type type) {
         return "GGUF_IS_Q5_K";
     if (type == element::ggufq6k)
         return "GGUF_IS_Q6_K";
+    if (type == element::gguf_iq2_s)
+        return "GGUF_IS_IQ2_S";
+    if (type == element::gguf_iq3_xxs)
+        return "GGUF_IS_IQ3_XXS";
+    if (type == element::gguf_iq3_s)
+        return "GGUF_IS_IQ3_S";
+    if (type == element::gguf_iq4_xs)
+        return "GGUF_IS_IQ4_XS";
     return nullptr;
 }
 

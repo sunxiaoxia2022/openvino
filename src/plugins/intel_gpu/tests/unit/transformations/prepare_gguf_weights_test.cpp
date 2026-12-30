@@ -444,6 +444,25 @@ TEST(PrepareGGUFWeights, NativeLoweringReusesPackedConstants) {
     }
 }
 
+TEST(PrepareGGUFWeights, NativeIqProjectionKeepsPackedWeights) {
+    for (const auto type : {gguf::GGUF_TYPE_IQ2_S, gguf::GGUF_TYPE_IQ3_XXS, gguf::GGUF_TYPE_IQ3_S, gguf::GGUF_TYPE_IQ4_XS}) {
+        SCOPED_TRACE(type);
+        const auto model = make_model(0, type, gguf::GGUF_TYPE_Q8_0);
+        model->set_rt_info(std::vector<int64_t>{type, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q3_K}, "quantized_types");
+        const auto projection = model->get_results()[0]->get_input_node_shared_ptr(0);
+        const auto* payload = projection->get_input_node_ptr(1)->get_input_node_ptr(0);
+        EXPECT_TRUE(has_packed_iq_weights(*model));
+        ASSERT_TRUE(lower_native_gguf_weights(model));
+        const auto lowered = model->get_results()[0]->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(is_type<op::FullyConnectedCompressed>(lowered));
+        EXPECT_EQ(lowered->get_input_node_ptr(1), payload);
+        EXPECT_EQ(lowered->get_input_element_type(1), gguf::gguf_native_element_type(type));
+
+        const auto unsupported_gather = make_model(0, type, type);
+        EXPECT_EQ(get_gguf_weight_eligibility(*unsupported_gather), GgufWeightEligibility::Compatibility);
+    }
+}
+
 TEST(PrepareGGUFWeights, NativeLoweringDoesNotModifyIneligibleModels) {
     const auto model = make_model(1);
     const auto before = model->get_ordered_ops();

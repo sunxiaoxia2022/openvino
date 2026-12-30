@@ -219,6 +219,16 @@ It also requires more import work than PQ2_0's direct copy.
 
 ## Integer formats
 
+### IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS
+
+IQ2_S (type 22, 82 bytes), IQ3_XXS (type 18, 98 bytes), IQ3_S (type 21, 110 bytes) and
+IQ4_XS (type 23, 136 bytes) each encode 256 weights per block. The frontend expands their
+codebooks to signed `i8` weights with `f32` scales and no zero point. IQ2_S uses one scale per
+16 weights; the other three use one scale per 32 weights. All four occur in the mixed-quant
+Qwen3.5-9B-UD-IQ3_XXS checkpoint. Supported OpenCL GPU fully connected layers retain packed
+blocks for the raw dot kernel, with FP16 transcode available for oneDNN prefill. Other paths
+use the decompression subgraphs; the checkpoint's Q3_K token embedding stays decomposed.
+
 ### Q4_0
 
 A block holds an F16 scale and 16 bytes of four-bit codes. GGML's low nibbles describe the

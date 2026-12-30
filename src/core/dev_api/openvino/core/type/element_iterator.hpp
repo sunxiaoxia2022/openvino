@@ -55,7 +55,7 @@ constexpr bool is_nibble_type(Type_t et) {
  * @return True if element type use byte(s) for its value, false otherwise.
  */
 constexpr bool is_byte_type(Type_t et) {
-    const bool is_gguf = et >= Type_t::ggufq40 && et <= Type_t::ggufptq10;
+    const bool is_gguf = et >= Type_t::ggufq40 && et <= Type_t::gguf_iq4_xs;
     return !is_bit_type(et) && !is_nibble_type(et) && !is_gguf && et != string;
 }
 

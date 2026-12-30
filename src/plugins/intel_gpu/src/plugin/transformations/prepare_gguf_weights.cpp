@@ -62,9 +62,13 @@ ModelNodes index_nodes(const NodeVector& ops) {
     return nodes;
 }
 
+bool is_packed_iq_type(int64_t type) {
+    return type == gguf::GGUF_TYPE_IQ2_S || type == gguf::GGUF_TYPE_IQ3_XXS || type == gguf::GGUF_TYPE_IQ3_S || type == gguf::GGUF_TYPE_IQ4_XS;
+}
+
 bool supports_file_type(int64_t type) {
-    return type == gguf::GGUF_TYPE_Q4_K || type == gguf::GGUF_TYPE_Q5_K || type == gguf::GGUF_TYPE_Q6_K ||
-           type == gguf::GGUF_TYPE_Q8_0;
+    return type == gguf::GGUF_TYPE_Q4_K || type == gguf::GGUF_TYPE_Q5_K || type == gguf::GGUF_TYPE_Q6_K || type == gguf::GGUF_TYPE_Q8_0 ||
+           is_packed_iq_type(type);
 }
 
 bool supports_consumer(const Input<Node>& weight, size_t width) {
@@ -148,12 +152,15 @@ bool supports_weight(const GGUFFileWeight& weight, const ModelNodes& nodes) {
         }
         const auto downstream = consumer->output(0).get_target_inputs();
         const auto& controls = consumer->get_control_dependents();
-        if ((weight.has_column_selection() && !is_type<ov::op::v0::MatMul>(consumer)) ||
-            !supports_consumer(input, shape.back()) ||
-            std::any_of(downstream.begin(), downstream.end(), [&](const auto& target) {
-                return !nodes.count(target.get_node());
-            }) ||
-            std::any_of(controls.begin(), controls.end(), [&](const auto* target) { return !nodes.count(target); })) {
+        if (((weight.has_column_selection() || is_packed_iq_type(type)) && !is_type<ov::op::v0::MatMul>(consumer)) || !supports_consumer(input, shape.back()) ||
+            std::any_of(downstream.begin(),
+                        downstream.end(),
+                        [&](const auto& target) {
+                            return !nodes.count(target.get_node());
+                        }) ||
+            std::any_of(controls.begin(), controls.end(), [&](const auto* target) {
+                return !nodes.count(target);
+            })) {
             return false;
         }
         has_local_consumer = true;
@@ -188,7 +195,12 @@ bool supports_file_metadata(const Model& model, const std::set<int64_t>& visible
         return false;
     }
     const auto& types = entry->second.as<std::vector<int64_t>>();
-    return std::all_of(types.begin(), types.end(), supports_file_type) &&
+    const bool native_iq = std::any_of(visible_types.begin(), visible_types.end(), is_packed_iq_type);
+    return std::all_of(types.begin(),
+                       types.end(),
+                       [&](int64_t type) {
+                           return supports_file_type(type) || (native_iq && type == gguf::GGUF_TYPE_Q3_K && visible_types.count(type) == 0);
+                       }) &&
            std::all_of(visible_types.begin(), visible_types.end(), [&](int64_t type) {
                return std::find(types.begin(), types.end(), type) != types.end();
            });
@@ -287,6 +299,14 @@ GgufWeightEligibility get_gguf_weight_eligibility(const Model& model) {
     }
     return supports_file_metadata(model, visible_types) ? GgufWeightEligibility::NativeCandidate
                                                         : GgufWeightEligibility::Compatibility;
+}
+
+bool has_packed_iq_weights(const Model& model) {
+    const auto nodes = model.get_ordered_ops();
+    return std::any_of(nodes.begin(), nodes.end(), [](const auto& node) {
+        const auto weight = as_type_ptr<GGUFFileWeight>(node);
+        return weight && is_packed_iq_type(weight->get_gguf_type());
+    });
 }
 
 bool has_gguf_moe_candidate(const Model& model) {

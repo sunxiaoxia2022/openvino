@@ -73,6 +73,15 @@ __kernel void gguf_weight_transcode(const __global uchar* source, __global half*
 #endif
 }
 #else
+#if defined(GGUF_IS_IQ2_S) || defined(GGUF_IS_IQ3_XXS) || defined(GGUF_IS_IQ3_S) || defined(GGUF_IS_IQ4_XS)
+#define FUNC(name) name
+#define FUNC_CALL(name) name
+#include "gguf/gguf_iq_tables.hpp"
+#include "gguf/gguf_iq_transcode.clh"
+#undef FUNC_CALL
+#undef FUNC
+#endif
+
 __kernel void gguf_weight_transcode(const __global uchar* source, __global half* weights) {
     const size_t block = get_global_id(0);
     const __global uchar* packed = source + block * GGUF_BLOCK_BYTES;
@@ -122,6 +131,12 @@ __kernel void gguf_weight_transcode(const __global uchar* source, __global half*
     const __global char* quants = (const __global char*)(packed + 2);
     for (uint index = 0; index < GGUF_BLOCK_ELEMS; ++index) {
         output[index] = convert_half_rte(d * quants[index]);
+    }
+#elif defined(GGUF_IS_IQ2_S) || defined(GGUF_IS_IQ3_XXS) || defined(GGUF_IS_IQ3_S) || defined(GGUF_IS_IQ4_XS)
+    half decoded[GGUF_BLOCK_ELEMS];
+    tq_decode_block(packed, decoded);
+    for (uint index = 0; index < GGUF_BLOCK_ELEMS; ++index) {
+        output[index] = decoded[index];
     }
 #endif
 }

@@ -456,6 +456,8 @@ static void CreateSegmentedGGUFWeightOp(ProgramBuilder& p, const std::shared_ptr
 
 REGISTER_FACTORY_IMPL(v0, Constant);
 
+void __register_SegmentedGGUFWeight_internal();
+
 void __register_SegmentedGGUFWeight_internal() {
     ProgramBuilder::RegisterFactory<op::SegmentedGGUFWeight>([](ProgramBuilder& p, const std::shared_ptr<Node>& node) {
         const auto weights = ov::as_type_ptr<op::SegmentedGGUFWeight>(node);
